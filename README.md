@@ -1,0 +1,255 @@
+# Instagram Traffic Analysis of Behavioral Data
+
+Nov 19, 2026
+
+## Overview
+
+This documents a working pipeline for decrypting and analyzing an Android app's own HTTPS traffic on a personal device/account, for self-research into what behavioral data an app collects and sends. It was built and run end-to-end against the Instagram Android app; a replication attempt against TikTok is also documented, including where it broke.
+
+The pipeline has four layers: (1) a rooted Android emulator, (2) Frida dynamic instrumentation to defeat the app's TLS certificate pinning, (3) mitmproxy as the man-in-the-middle HTTPS proxy, and (4) a set of Python scripts that decode Instagram's specific wire formats (Thrift, signed payloads, GraphQL, zstd/gzip compression) into structured, queryable data and a human-readable behavioral summary.
+
+## Environment & Prerequisites
+
+| Component | Used here |
+| --- | --- |
+| Host OS | Ubuntu |
+| Emulator | Android Studio AVD Manager |
+| Frida | 17.26.2 (CLI must match frida-server's version) |
+| MITM proxy | mitmproxy / mitmdump / mitmweb |
+| Unpinning scripts | httptoolkit/frida-interception-and-unpinning |
+| Python | 3.x, with `mitmproxy`, `pandas`, `zstandard` installed |
+
+The frida CLI version and the frida-server binary pushed to the device must match exactly, or `frida -U` will fail to attach.
+
+## Step 1 — Emulator Setup
+
+Android Studio offers two kinds of system image per device; only one of them is rootable:
+
+| AVD image type | `tag.id` | `PlayStore.enabled` | Rootable? |
+| --- | --- | --- | --- |
+| Google APIs | `google_apis` | `false` | Yes |
+| Google Play Store | `google_apis_playstore` | `true` | No (production-signed) |
+
+Create (or pick) an AVD using the **Google APIs** image, not the Play Store image — the Play Store image is production-signed and cannot be rooted, which blocks everything downstream (CA cert injection, frida-server, SELinux permissive mode).
+
+Once booted:
+
+```bash
+adb root
+adb remount
+```
+
+If the emulator was started without a writable system partition, restart it with:
+
+```bash
+emulator -avd <avd_name> -writable-system
+```
+
+## Step 2 — Frida Setup
+
+Install the Frida CLI on the host (match the version to frida-server exactly), then push the matching frida-server binary to the device and run it:
+
+```bash
+pip install frida-tools
+frida --version                 # note the exact version, e.g. 17.26.2
+
+# push a frida-server binary of the SAME version to the device
+adb push frida-server /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/frida-server
+adb shell setenforce 0          # SELinux permissive
+adb shell "nohup /data/local/tmp/frida-server > /dev/null 2>&1 &"
+```
+
+Verify the device is visible and processes are enumerable:
+
+```bash
+frida-ps -U
+```
+
+**Known issue — frida-server does not persist across reboots.** `/data/local/tmp` on this emulator image does not survive an `adb reboot`. After every reboot, re-push and re-start frida-server before continuing. Using `nohup ... &` (rather than a bare `&` in a one-shot `adb shell` command) is more reliable for keeping it backgrounded.
+
+## Step 3 — mitmproxy & System CA Certificate
+
+Install mitmproxy on the host and run it once to generate its CA certificate (`~/.mitmproxy/mitmproxy-ca-cert.pem` by default).
+
+The certificate must be installed into the **system** trust store (not just the user store), using Android's `subject_hash_old` naming convention:
+
+```bash
+openssl x509 -inform PEM -subject_hash_old -in mitmproxy-ca-cert.pem | head -1
+# e.g. output: c8750f0d
+
+adb push mitmproxy-ca-cert.pem /system/etc/security/cacerts/c8750f0d.0
+adb shell chmod 644 /system/etc/security/cacerts/c8750f0d.0
+adb reboot
+```
+
+Re-push and restart frida-server after this reboot (see Step 2).
+
+## Step 4 — SSL Pinning Bypass
+
+Clone the [httptoolkit/frida-interception-and-unpinning](https://github.com/httptoolkit/frida-interception-and-unpinning) script suite. Spawn the target app under Frida with the full script chain (note: `native-connect-hook.js` and `native-tls-hook.js` sit at the repo root; the rest are under `android/`):
+
+```bash
+frida -U \
+  -l config.js \
+  -l native-connect-hook.js \
+  -l native-tls-hook.js \
+  -l android/android-proxy-override.js \
+  -l android/android-system-certificate-injection.js \
+  -l android/android-certificate-unpinning.js \
+  -l android/android-certificate-unpinning-fallback.js \
+  -f com.instagram.android
+```
+
+### The Instagram-specific snag
+
+The generic scripts patch standard Android TLS paths (OkHttp, TrustManager) and even include a fallback patch for Meta's Proxygen pinning. But Instagram's traffic still threw a second, unrecognized error:
+
+```
+[ ] Unrecognized TLS error - this must be patched manually
+Thrown by com.facebook.mobilenetwork.internal.certificateverifier.CertificateVerifier->verify
+```
+
+This class is Instagram's own custom native certificate verifier, sitting on top of its Proxygen-based networking stack, and isn't covered by the generic scripts. It required a custom Frida Java hook (`instagram-custom-unpin.js`) that patches every overload of `verify` to return cleanly instead of throwing:
+
+```javascript
+Java.perform(function () {
+  var CertificateVerifier = Java.use(
+    'com.facebook.mobilenetwork.internal.certificateverifier.CertificateVerifier'
+  );
+  CertificateVerifier.verify.overloads.forEach(function (overload) {
+    overload.implementation = function () {
+      // return cleanly without calling the original — skips the pin check
+      console.log('[+] Patched CertificateVerifier.verify (bypassed)');
+    };
+  });
+});
+```
+
+If this throws a `ClassCastException`, the overload's actual argument/return types differ from what's assumed — dump the method signature first and adjust the stub's return value accordingly. Add this script to the same `-l` chain above. Once loaded, Instagram traffic decrypted cleanly in mitmweb.
+
+## Step 5 — Capturing Traffic
+
+With the app still running under Frida (pinning bypassed), start mitmdump to both record a lossless raw capture and, optionally, decode structured fields live:
+
+```bash
+mitmdump -s ig_capture_analyze.py -w capture.mitm
+```
+
+- `-w capture.mitm` writes every flow, raw, to a file you can replay or re-analyze later — this file is never mutated by the decoding step.
+- `-s ig_capture_analyze.py` is an optional live addon that writes structured decoded fields (friendly names, decoded auth tokens, etc.) into a SQLite database *as traffic flows through*, without touching the raw capture.
+
+If port 8080 is already bound (e.g. a leftover `mitmweb` process), either kill the old process (`pgrep -af mitm`, then `kill <pid>`) or pass `--listen-port 8081` to mitmdump and update the emulator's proxy override to match.
+
+Use the app normally for the duration of the research session, then stop mitmdump. `capture.mitm` is the durable artifact everything downstream reads from.
+
+## Step 6 — Offline Analysis Pipeline
+
+Run these in order against `capture.mitm`. Each is a standalone script, built specifically for Instagram's wire formats (Thrift `cmsg` blobs, `x-meta-zca` device-attestation headers, `IGT` bearer tokens, Meta's `signed_body` ad format, zstd/gzip-compressed response bodies).
+
+| # | Script | Input | Output |
+| --- | --- | --- | --- |
+| 1 | `ig_deep_analysis.py` | `capture.mitm` | `full_bodies.csv`, `ad_telemetry.csv`, `graphql_engagement.csv` |
+| 2 | `ig_behavioral_summary.py` | `ad_telemetry.csv` | `behavioral_events.csv`, `session_summary.csv`, `interaction_summary.csv` |
+| 3 | `ig_general_behavior_summary.py` | all three CSVs from step 1 | `behavioral_events.csv`, `reel_dwell_summary.csv`, `screen_time_intervals.csv`, `session_summary.csv`, `taps_summary.csv` |
+
+```bash
+pip install mitmproxy zstandard pandas
+
+python3 ig_deep_analysis.py capture.mitm --outdir ./analysis
+
+python3 ig_general_behavior_summary.py \
+  --ad-telemetry ./analysis/ad_telemetry.csv \
+  --graphql ./analysis/graphql_engagement.csv \
+  --full-bodies ./analysis/full_bodies.csv \
+  --outdir ./analysis/behavior
+```
+
+`ig_behavioral_summary.py` (ad-telemetry-only) is superseded by `ig_general_behavior_summary.py`, which combines all three sources; it's kept for a narrower, ads-focused view if that's all that's needed.
+
+**Known issue (fixed):** an early version of `ig_deep_analysis.py` read response bodies via mitmproxy's raw (pre-decompression) bytes. Instagram compresses most responses with **Zstandard** (magic bytes `28 B5 2F FD`), which this missed, mislabeling \~17% of responses as unreadable binary. The fix detects compression by magic bytes (not just the `content-encoding` header, which isn't always reliable) and decompresses with `zstandard`/`gzip`/`brotli` as needed before decoding.
+
+## Results Summary
+
+One research session was captured: **46.8 minutes** of wall-clock time (07:26–08:13 UTC), with one real continuous **active-use session of \~21.7 minutes** (07:51–08:13). 996+ HTTP flows were captured across \~15 distinct hosts, dominated by CDN media (fbcdn, cdninstagram) and the `i.instagram.com` / `graph.instagram.com` API hosts.
+
+### Device & session telemetry sent on nearly every request
+
+- An `x-meta-zca` header (base64 JSON) carrying Google Play Integrity status (`PLAY_INTEGRITY_DISABLED_BY_CONFIG`), ADB/USB-debug flags, and battery state — present on 985/996 flows.
+- The `IGT` bearer auth token, decodable to `ds_user_id` and `sessionid`.
+- A `pigeon_nest` analytics channel sending gzip-compressed Apache Thrift payloads (schema unknown; structure partially recoverable).
+
+### Ad targeting & bidding (from `ad_telemetry.csv`)
+
+Every ad-slot request carries \~77 behavioral signal fields (dwell time, taps, device/context state, nav history) — this is Instagram's general engagement telemetry, not ad-exclusive. Of 17 ad requests in the session, 4 returned actual ads (11 ad-item rows, since one response can carry several candidates):
+
+| Advertiser | eCPM bid | eCPM price paid | Predicted CTR | Predicted CVR | User's assessed value |
+| --- | --- | --- | --- | --- | --- |
+| HFM | $1,122.75 | — | — | — | — |
+| IT-Park | $351.32 | $256.00 | 1.58% | 0.11% | $83.40 |
+| Igor Tulchinsky (×3) | $287.92 | — | — | — | — |
+| MSM Grad | $241.02 | $227.24 | 1.46% | 0.19% | $83.40 |
+| HFM | $539.68 | — | — | — | — |
+| Cloudvisor | $160.61 | $99.18 | 0.69% | 0.001% | $83.40 |
+| UNICAF | $222.23 | — | — | — | — |
+| Britam | $137.55 | $125.00 | 1.19% | 0.04% | $134.77 |
+| IMerit Inc | $152.80 | — | — | — | — |
+
+The "user's assessed value" ($83–135) is Meta's internal per-impression valuation and changed between sessions, suggesting it's recomputed from recent behavior rather than fixed.
+
+### GraphQL traffic, by category (112 calls)
+
+| Category | Count | Examples |
+| --- | --- | --- |
+| Direct messages | 37 | Thread/presence/typing queries (surface activity, not message content) |
+| Monetization | 21 | `QuickPromotionSurfaceQueryV3` (in-app upsell checks) |
+| Engagement instrumentation | 20 | `ScreenTimeSyncV3Mutation`, `LogInboxTrayItemImpression` |
+| Other | 20 | Privacy-flow triggers, badge counts |
+| Experimentation | 14 | A/B assignment queries, Bloks app roots |
+
+### Instagram's own official screen-time measurement
+
+`ScreenTimeSyncV3Mutation` carries the exact numbers that power Instagram's own "Your Activity → Time Spent" screen, synced to Meta every few minutes, split by tag:
+
+- **FOREGROUND**: reached 1,200s (20 min) cumulative by the last sync point in the session (counter resets at least once — read the latest value before a reset, don't sum across resets).
+- **MESSAGING**: synced in much smaller increments, consistent with brief DM visits.
+
+### Reel/post dwell time (44 distinct items measured)
+
+Total measured dwell: 2,572 seconds. One item accumulated 1,561.8s across 2 views — very likely left playing/backgrounded rather than actively watched; the next-highest was 251s, then a steep drop to the 20–50s range typical of normal scrolling.
+
+### Taps / gestures (113 discrete events across sources)
+
+3 likes, 3 app-level shares + 3 DM-shares, 1 comment, 8 gestures (5 swipe-up, 2 auto-advance, 1 close), 2 inbox-tray impressions, 3 DM-items-seen, plus 32 reels batch-marked "seen" via `write_seen_state`.
+
+### Time-between-events
+
+Median gap between consecutive behavioral events: \~4–12 seconds; highly bursty (mean 25–40s, max \~1,500s), consistent with scroll-pause-scroll usage rather than steady, even pacing.
+
+## TikTok Replication Attempt
+
+The same pipeline was pointed at a sideloaded TikTok APK (`com.zhiliaoapp.musically.go`, the "TikTok Lite" build) on the same rooted emulator, reusing the existing cert/root setup. It did not work.
+
+**Failure:** spawning the app under the full native + Java unpinning script chain crashed the process immediately:
+
+```
+vendor/unbundled_google/libs/ndk_translation/runtime/host_call_frame_arm.cc:41: CHECK failed
+Process crashed: Trace/BPT trap (SIGABRT)
+```
+
+**Root cause:** this AVD runs an x86 system image. `com.zhiliaoapp.musically.go` ships ARM-only native libraries, which Android runs through its ARM-to-x86 binary translator. Frida's native-level hooks (`native-connect-hook.js`, `native-tls-hook.js`) patch instruction prologues inside native code at load time, and that patching collides with the translator's own call-frame bookkeeping — a known failure mode when combining Frida's native hooking with x86-emulated ARM apps. This is unrelated to certificate pinning itself.
+
+**Suggested next steps (untried as of this writing):**
+
+1. Retry with only the Java-level unpinning scripts (drop `native-connect-hook.js` / `native-tls-hook.js`) — some apps don't need native-level interception at all if they use a conventional OkHttp/TrustManager path.
+2. If native hooks are required, try attaching *after* the app has fully launched (`frida -U -n <pkg>`) rather than spawning with `-f`, so the native libraries finish loading before Frida patches them.
+3. Create a second AVD using an **arm64-v8a** system image instead of x86. This runs slower (software-emulated ARM64 on an x86 host) but avoids the translation layer entirely, which removes this class of crash. The rest of the pipeline (rooting, CA cert injection, unpinning, mitmproxy) is unchanged.
+4. If traffic does start flowing, TikTok's wire format will need its own reverse-engineering pass (likely different signing headers and encodings from Instagram's Thrift/signed\_body scheme) before a `ig_deep_analysis.py`-equivalent decoder can be built for it.
+
+## Limitations & Caveats
+
+- **Thrift `cmsg` decoding is schema-less.** No official `.thrift` IDL was available, so the decoder recovers raw field structure (`f1`, `f9`, …) rather than real field names — useful for spotting what's populated, not for authoritative labeling of every value.
+- **Ad/GraphQL detection is heuristic**, matched against patterns observed in this specific capture (endpoint paths, `x-fb-request-analytics-tags`, friendly-name keyword lists). A capture with different traffic shapes may need the detection rules adjusted; nothing is silently dropped — unmatched rows still appear in `full_bodies.csv`.
+- **Screen-time counters reset unpredictably** (visible as negative deltas in `screen_time_intervals.csv`). Treat each stretch between resets independently; don't sum across a reset.
+- **This reflects one \~47-minute session** from one account. Ad bidding figures, behavioral signal values, and category distributions will vary across sessions, time of day, and account history — they shouldn't be read as fixed/representative numbers for Instagram generally.
+- **Rooting and pinning bypass only works on a Google APIs (non–Play Store) AVD image.** This entire methodology is for research on one's own device/account; it does not apply to a production-signed retail device without an unlocked bootloader.
