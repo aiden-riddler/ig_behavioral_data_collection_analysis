@@ -169,6 +169,72 @@ python3 ig_general_behavior_summary.py \
 
 **Known issue (fixed):** an early version of `ig_deep_analysis.py` read response bodies via mitmproxy's raw (pre-decompression) bytes. Instagram compresses most responses with **Zstandard** (magic bytes `28 B5 2F FD`), which this missed, mislabeling \~17% of responses as unreadable binary. The fix detects compression by magic bytes (not just the `content-encoding` header, which isn't always reliable) and decompresses with `zstandard`/`gzip`/`brotli` as needed before decoding.
 
+## Step 7 — Deeper Decoding: Host/SNI Audit & Pigeon/Thrift Analytics
+
+A follow-up pass went past the JSON/GraphQL layer of the rooted capture (`capture.mitm` from Step 5) to settle two open questions: which hosts actually receive traffic, and whether any raw motor/sensor-level signals (touch coordinates, swipe kinematics) are transmitted at all.
+
+**Host/SNI audit.** A small script (`host_audit.py`) walks the capture with `mitmproxy.io.FlowReader`, tallies every distinct request host, and flags anything outside a known-Meta domain suffix list:
+
+```python
+from mitmproxy.io import FlowReader
+# ...iterate flow.request.pretty_host, classify against known Meta suffixes
+```
+
+Result: of \~19 distinct hosts contacted in a 47-minute session, only 2 were non-Meta — `play.googleapis.com` (`/log/batch`, Google Play Services' own protobuf logging, not Instagram's) and `www.gstatic.com` (a static resource fetch). Every behavioral-data endpoint goes to Meta-owned infrastructure (`instagram.com`, `fbcdn.net`, `cdninstagram.com`, `facebook.com` and subdomains) — including oddly-named hosts like `<uuid>-netseer-ipaddr-assoc.*.fbcdn.net`, which turned out to be Meta's own CDN network-location probing (NetSeer tech), not a third party.
+
+**Body format inventory.** A second script (`body_inventory.py`) decompresses each distinct `(host, path)` request body (following `Content-Encoding`) and classifies it as JSON, form-urlencoded, or binary/unknown. The highest-volume unknown endpoint, `graph.instagram.com/pigeon_nest` (128 requests in one session — the single busiest endpoint observed), turned out to be a `multipart/form-data` upload with a field named `cmsg` containing a **gzip-compressed Thrift Compact Protocol payload** (the multipart body itself declares `thrift_protocol=compact`).
+
+**Schema-less Thrift Compact Protocol decoder.** With no official `.thrift` IDL available, a generic recursive decoder (`thrift_compact_dump.py` / `find_pigeon_events.py`) was written from the Compact Protocol wire-format spec directly: field-id-delta headers, zigzag varints for signed integers, length-prefixed binary/string fields, and recursive list/set/map/struct containers. Decoding batches of `cmsg` payloads surfaces a stream of named analytics event records, each shaped like:
+
+```
+{ name: <event name string>, weight: <double>, count: <int>,
+  payload: <JSON string — the actual event-specific data>,
+  session_id: <int>, ts_ms: <int>, event_uuid: <string> }
+```
+
+**Finding: Tier 3 (motor/sensor) signals are present.** Among the decoded event names, `instagram_organic_gesture` (36 instances in one session, all from the Reels/Clips viewer) carries genuine raw touch geometry and swipe kinematics in its JSON payload:
+
+```json
+{"type":"swipe_up","start_x_position":241.89,"start_y_position":390.07,
+ "end_x_position":271.98,"end_y_position":523.77,
+ "x_velocity":-20.16,"y_velocity":127.84,
+ "screen_width":411.43,"screen_height":866.29,
+ "is_long_pressed":false,"press_to_swipe_duration_sec":null, ...}
+```
+
+This is not a categorical label (as with the `req.gesture` field in ad\_telemetry, which only ever carries a string like `swipe_up`) — it is the actual start/end touch coordinates and the velocity vector of the swipe, plus device screen dimensions. This is the clearest evidence found in this study that Instagram's telemetry reaches below interpreted UI actions into near-raw motor input.
+
+Two other event names that looked promising from their names alone were checked and ruled out:
+
+- **`ig_press_location_event`** (3 instances) — despite the name, this is a *network/CDN location probe* (`target_hostname_v4/v6`, `client_public_ipv4`, `server_ipv4`), not a touch-press location.
+- **`instagram_clips_swipe_forward` / `instagram_clips_viewer_swipe_forward`** (84 instances combined) — navigation-only metadata (which media index was swiped to); no coordinates.
+
+**Caveats on this finding**: the Thrift decoder is schema-less (field names above come from the embedded JSON payload, not from Thrift field names, which are numeric-only); only swipe/tap gestures in the Reels/Clips viewer were confirmed — other gesture types, other screens, and other possible motor/sensor channels (pinch-zoom, accelerometer/gyroscope, keystroke dynamics) remain unconfirmed either way; and this was all from the one \~47-minute session described in Results Summary below.
+
+## Step 8 — Non-Rooted Replication (objection patchapk)
+
+A separate effort replicated the same capture on a **non-rooted** emulator, using APK patching instead of a system-level Frida daemon — useful for anyone without a rootable AVD, or testing against a production device posture.
+
+**Pipeline**: `objection patchapk --source <apk> --network-security-config --enable-debug` decodes the APK with `apktool`, injects a Frida Gadget (`libfrida-gadget.so`) plus a `loadLibrary` call into the main activity's smali, adds a permissive `network_security_config.xml` so the patched app trusts a user-installed CA cert (rather than requiring system cert injection), rebuilds, zipaligns, and signs.
+
+**Bug 1 — apktool's rebuild step silently OOMs, and objection doesn't check for it.** `apktool`'s dex-rebuild step parallelizes across each `classes*.dex` file via a thread pool; for a large app (Instagram has many dex files), concurrent rebuild jobs collectively exceed any single JVM heap size, regardless of how high `-Xmx` is set (observed OOM at 8GB, 24GB+12GB swap, each time at a different internal `dexlib2` allocation site — the signature of many parallel jobs exhausting a shared heap, not one job needing more memory). Critically, `objection` prints `"Built new APK with injected loadLibrary and frida-gadget"` and proceeds to sign and output a final APK **even after this OOM** — every build produced this way is silently corrupted.
+
+**Fix**: force the dex rebuild to run serially. `objection`'s CLI has no pass-through flag for `apktool`'s `-j` (jobs) option, so the fix is to edit the `apktool` launcher script itself (`/usr/local/bin/apktool`, a thin wrapper invoking `java -jar apktool.jar "$@"`) to always append `-j 1` when the subcommand is `b`/`build` or `d`/`decode`. While editing it, also note: the script **hardcodes `-Xmx1024M`**, which — due to how the JVM resolves repeated `-Xmx` flags when `JAVA_TOOL_OPTIONS` is also set — silently overrides any higher heap set via that environment variable. Set the real heap ceiling directly in the script instead of relying on the env var.
+
+**Bug 2 — multi-arch "universal" APKs corrupt Meta's SoLoader native-lib loading on rebuild.** A merged/universal source APK (bundling `arm64-v8a` and `x86_64` variants of the same library side by side) produced a patched build that installed and launched, but crashed immediately with `UnsatisfiedLinkError: ... libsuperpack-jni.so is for EM_AARCH64 instead of EM_X86_64` — Meta's custom native-library delivery system ("SoLoader", via `BackupSoSource`/`ExtractFromZipSoSource`) picked the wrong architecture's blob after `apktool` repacked the zip, even though the standard `lib/x86_64/` directory was untouched and correct.
+
+**Fix**: download an architecture-specific `.apkm` bundle from APKMirror (just a zip containing `base.apk` plus per-density/locale `split_config.*.apk` files — no separate per-ABI split in this case, meaning `base.apk` itself was single-arch x86\_64, confirmed via `unzip -l base.apk | grep -i superpack` showing only one `x86_64` entry, no `arm64-v8a`). Patch **only** `base.apk` with `objection` (it has no native libs to corrupt), leave the other split(s) completely untouched, then install together:
+
+```bash
+objection patchapk --source base.apk --network-security-config --enable-debug
+# sign both with the same debug key (objection's own key only covers base.apk)
+apksigner sign --ks debug.keystore --out base.final.apk base.objection.apk
+apksigner sign --ks debug.keystore --out split_config.xxhdpi.final.apk split_config.xxhdpi.apk
+adb install-multiple base.final.apk split_config.xxhdpi.final.apk
+```
+
+With both fixes in place, the patched app installs and launches cleanly. The remaining steps (proxy via `adb shell settings put global http_proxy <host-ip>:<port>`, installing the mitmproxy CA cert as a **user** cert rather than a system cert, and attaching with `frida -U Gadget -l ...` — note: no `-f`, no `-n <package>`; the embedded Gadget is attached by the literal name `Gadget`, not the app's package name) mirror Steps 3–5 above, adapted for the non-root trust model.
+
 ## Results Summary
 
 One research session was captured: **46.8 minutes** of wall-clock time (07:26–08:13 UTC), with one real continuous **active-use session of \~21.7 minutes** (07:51–08:13). 996+ HTTP flows were captured across \~15 distinct hosts, dominated by CDN media (fbcdn, cdninstagram) and the `i.instagram.com` / `graph.instagram.com` API hosts.
@@ -222,6 +288,10 @@ Total measured dwell: 2,572 seconds. One item accumulated 1,561.8s across 2 view
 
 3 likes, 3 app-level shares + 3 DM-shares, 1 comment, 8 gestures (5 swipe-up, 2 auto-advance, 1 close), 2 inbox-tray impressions, 3 DM-items-seen, plus 32 reels batch-marked "seen" via `write_seen_state`.
 
+### Motor/sensor signals (Tier 3) — `instagram_organic_gesture`
+
+See Step 7 above for the full discovery path. In short: a deeper decode of the Pigeon analytics pipeline (Thrift Compact Protocol, nested inside gzip-compressed multipart uploads to `pigeon_nest`) surfaced an event, `instagram_organic_gesture`, that carries raw touch coordinates and swipe velocity (`start_x_position`, `start_y_position`, `end_x_position`, `end_y_position`, `x_velocity`, `y_velocity`, screen dimensions, long-press flag) — not just a categorical gesture-type string. This confirms genuine Tier 3 (motor/sensor-level) data transmission, at least for swipe/tap gestures in the Reels/Clips viewer context.
+
 ### Time-between-events
 
 Median gap between consecutive behavioral events: \~4–12 seconds; highly bursty (mean 25–40s, max \~1,500s), consistent with scroll-pause-scroll usage rather than steady, even pacing.
@@ -253,3 +323,7 @@ Process crashed: Trace/BPT trap (SIGABRT)
 - **Screen-time counters reset unpredictably** (visible as negative deltas in `screen_time_intervals.csv`). Treat each stretch between resets independently; don't sum across a reset.
 - **This reflects one \~47-minute session** from one account. Ad bidding figures, behavioral signal values, and category distributions will vary across sessions, time of day, and account history — they shouldn't be read as fixed/representative numbers for Instagram generally.
 - **Rooting and pinning bypass only works on a Google APIs (non–Play Store) AVD image.** This entire methodology is for research on one's own device/account; it does not apply to a production-signed retail device without an unlocked bootloader.
+
+* **Thrift decoding is schema-less**: no official `.thrift` IDL was available; the decoder relies on Compact Protocol wire-format structure plus an embedded JSON payload string for field names. A field not yet recognized as meaningful could still be misread or missed.
+* **Tier 3 coverage is partial**: the confirmed motor/sensor finding (`instagram_organic_gesture`) covers swipe/tap gestures in the Reels/Clips viewer only; other gesture types, other screens, and other possible motor/sensor channels (pinch-zoom, accelerometer/gyroscope, keystroke dynamics) remain unconfirmed either way.
+* **`objection patchapk` builds are not self-verifying**: it reports success and signs an output APK even when its internal `apktool` rebuild step throws an OutOfMemoryError partway through — always verify a patched build's integrity (e.g. `unzip -l ... | grep -i gadget` and `grep -i superpack`) before trusting it, not just its exit message.
