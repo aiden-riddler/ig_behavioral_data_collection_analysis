@@ -209,31 +209,42 @@ Two other event names that looked promising from their names alone were checked 
 - **`ig_press_location_event`** (3 instances) — despite the name, this is a *network/CDN location probe* (`target_hostname_v4/v6`, `client_public_ipv4`, `server_ipv4`), not a touch-press location.
 - **`instagram_clips_swipe_forward` / `instagram_clips_viewer_swipe_forward`** (84 instances combined) — navigation-only metadata (which media index was swiped to); no coordinates.
 
-**Caveats on this finding**: the Thrift decoder is schema-less (field names above come from the embedded JSON payload, not from Thrift field names, which are numeric-only); only swipe/tap gestures in the Reels/Clips viewer were confirmed — other gesture types, other screens, and other possible motor/sensor channels (pinch-zoom, accelerometer/gyroscope, keystroke dynamics) remain unconfirmed either way; and this was all from the one \~47-minute session described in Results Summary below.
-
-## Step 8 — Non-Rooted Replication (objection patchapk)
-
-A separate effort replicated the same capture on a **non-rooted** emulator, using APK patching instead of a system-level Frida daemon — useful for anyone without a rootable AVD, or testing against a production device posture.
-
-**Pipeline**: `objection patchapk --source <apk> --network-security-config --enable-debug` decodes the APK with `apktool`, injects a Frida Gadget (`libfrida-gadget.so`) plus a `loadLibrary` call into the main activity's smali, adds a permissive `network_security_config.xml` so the patched app trusts a user-installed CA cert (rather than requiring system cert injection), rebuilds, zipaligns, and signs.
-
-**Bug 1 — apktool's rebuild step silently OOMs, and objection doesn't check for it.** `apktool`'s dex-rebuild step parallelizes across each `classes*.dex` file via a thread pool; for a large app (Instagram has many dex files), concurrent rebuild jobs collectively exceed any single JVM heap size, regardless of how high `-Xmx` is set (observed OOM at 8GB, 24GB+12GB swap, each time at a different internal `dexlib2` allocation site — the signature of many parallel jobs exhausting a shared heap, not one job needing more memory). Critically, `objection` prints `"Built new APK with injected loadLibrary and frida-gadget"` and proceeds to sign and output a final APK **even after this OOM** — every build produced this way is silently corrupted.
-
-**Fix**: force the dex rebuild to run serially. `objection`'s CLI has no pass-through flag for `apktool`'s `-j` (jobs) option, so the fix is to edit the `apktool` launcher script itself (`/usr/local/bin/apktool`, a thin wrapper invoking `java -jar apktool.jar "$@"`) to always append `-j 1` when the subcommand is `b`/`build` or `d`/`decode`. While editing it, also note: the script **hardcodes `-Xmx1024M`**, which — due to how the JVM resolves repeated `-Xmx` flags when `JAVA_TOOL_OPTIONS` is also set — silently overrides any higher heap set via that environment variable. Set the real heap ceiling directly in the script instead of relying on the env var.
-
-**Bug 2 — multi-arch "universal" APKs corrupt Meta's SoLoader native-lib loading on rebuild.** A merged/universal source APK (bundling `arm64-v8a` and `x86_64` variants of the same library side by side) produced a patched build that installed and launched, but crashed immediately with `UnsatisfiedLinkError: ... libsuperpack-jni.so is for EM_AARCH64 instead of EM_X86_64` — Meta's custom native-library delivery system ("SoLoader", via `BackupSoSource`/`ExtractFromZipSoSource`) picked the wrong architecture's blob after `apktool` repacked the zip, even though the standard `lib/x86_64/` directory was untouched and correct.
-
-**Fix**: download an architecture-specific `.apkm` bundle from APKMirror (just a zip containing `base.apk` plus per-density/locale `split_config.*.apk` files — no separate per-ABI split in this case, meaning `base.apk` itself was single-arch x86\_64, confirmed via `unzip -l base.apk | grep -i superpack` showing only one `x86_64` entry, no `arm64-v8a`). Patch **only** `base.apk` with `objection` (it has no native libs to corrupt), leave the other split(s) completely untouched, then install together:
+**Reproducing this**: the scripts below are attached alongside this document. Run them in this order against a mitmproxy capture file:
 
 ```bash
-objection patchapk --source base.apk --network-security-config --enable-debug
-# sign both with the same debug key (objection's own key only covers base.apk)
-apksigner sign --ks debug.keystore --out base.final.apk base.objection.apk
-apksigner sign --ks debug.keystore --out split_config.xxhdpi.final.apk split_config.xxhdpi.apk
-adb install-multiple base.final.apk split_config.xxhdpi.final.apk
+# 1. Host/SNI audit — settles which parties actually receive traffic (RQ1b)
+python3 host_audit.py capture.mitm [capture2.mitm ...]
+
+# 2. Format-inventory every distinct (host, path) request body in the capture
+pip install zstandard brotli --break-system-packages
+python3 body_inventory.py capture.mitm [capture2.mitm ...]
+
+# 3. Dump full request bodies for one specific endpoint, to inspect by hand
+python3 body_dump.py capture.mitm <host-substring> <path-substring> --limit 3
+# add --hex if the body doesn't decode cleanly as text
+
+# 4. Extract and gunzip every 'cmsg' multipart field from pigeon_nest requests
+python3 extract_cmsg.py capture.mitm graph.instagram.com pigeon_nest /tmp/pigeon_cmsg
+
+# 5. Structurally dump one decoded Thrift Compact Protocol buffer (schema-less —
+#    shows field ids/types/values, not field names, since no .thrift IDL exists)
+python3 thrift_compact_dump.py /tmp/pigeon_cmsg/cmsg_001.thrift.bin --max-structs 20
+
+# 6. Search every decoded buffer for named events matching keywords, writing
+#    full (untruncated) JSON payloads to a file instead of flooding the terminal
+python3 find_pigeon_events.py /tmp/pigeon_cmsg/*.thrift.bin \
+    --keywords gesture,press,location,touch,scroll,swipe,tap,coordinate,velocity,pointer,motion,sensor,accel,gyro \
+    --out /tmp/pigeon_gesture_matches.txt
+# or --all to list every event name actually present, unfiltered
+
+# 7. Pull the full payload for a specific event name out of that file
+grep -A2 "instagram_organic_gesture" /tmp/pigeon_gesture_matches.txt
+grep -A2 "ig_press_location_event" /tmp/pigeon_gesture_matches.txt
 ```
 
-With both fixes in place, the patched app installs and launches cleanly. The remaining steps (proxy via `adb shell settings put global http_proxy <host-ip>:<port>`, installing the mitmproxy CA cert as a **user** cert rather than a system cert, and attaching with `frida -U Gadget -l ...` — note: no `-f`, no `-n <package>`; the embedded Gadget is attached by the literal name `Gadget`, not the app's package name) mirror Steps 3–5 above, adapted for the non-root trust model.
+Scripts: `host_audit.py`, `body_inventory.py`, `body_dump.py`, `extract_cmsg.py`, `thrift_compact_dump.py`, `find_pigeon_events.py`.
+
+**Caveats on this finding**: the Thrift decoder is schema-less (field names above come from the embedded JSON payload, not from Thrift field names, which are numeric-only); only swipe/tap gestures in the Reels/Clips viewer were confirmed — other gesture types, other screens, and other possible motor/sensor channels (pinch-zoom, accelerometer/gyroscope, keystroke dynamics) remain unconfirmed either way; and this was all from the one \~47-minute session described in Results Summary below.
 
 ## Results Summary
 
